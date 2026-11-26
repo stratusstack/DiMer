@@ -8,11 +8,9 @@ import structlog
 from dimer.core.algorithms.base import (
     BaseAlgorithm,
     CROSS_DB_ROW_LIMIT,
-    MAX_DETAIL_ROWS,
     _WHERE_CHUNK_SIZE,
     _build_hash_expr,
     _get_col_value,
-    _mismatched_columns,
     _python_row_hash,
     _supports_sql,
     _validate_identifier,
@@ -44,8 +42,9 @@ class HashDiffAlgorithm(BaseAlgorithm):
 
     * **Same DB type** (e.g. PostgreSQL ↔ PostgreSQL): hashes are
       produced by the same function, so rows with matching hashes are
-      provably identical and skipped.  Only hash-differing rows are
-      fetched for column-level detail.
+      trusted as identical and skipped.  Only hash-differing rows are
+      fetched, and their canonical values decide whether they are
+      MODIFIED (equal values can cast to different text).
     * **Different DB types** (e.g. PostgreSQL ↔ Snowflake): hash
       functions differ, so direct comparison is not valid.  Non-key
       columns are fetched for all common-key rows, but ADDED/DELETED
@@ -289,32 +288,13 @@ class HashDiffAlgorithm(BaseAlgorithm):
         lookup_a = {tuple(_get_col_value(r, k) for k in keys_a): r for r in fetched_a}
         lookup_b = {tuple(_get_col_value(r, k) for k in keys_a): r for r in rows_b_remapped}
 
-        if trust_hashes:
-            # All candidates are confirmed modified — classify for detail only
-            for key_tuple in candidates[:MAX_DETAIL_ROWS]:
-                row_a = lookup_a.get(key_tuple)
-                row_b = lookup_b.get(key_tuple)
-                key_vals = {k: v for k, v in zip(keys_a, key_tuple)}
-                mismatched: List[str] = []
-                if row_a and row_b:
-                    mismatched = _mismatched_columns(row_a, row_b, non_key_cols)
-                row_diffs.append(DiffRow(
-                    key_values=key_vals,
-                    status=RowStatus.MODIFIED,
-                    mismatched_columns=mismatched,
-                    source_values=row_a,
-                    target_values=row_b,
-                ))
-            for key_tuple in candidates[MAX_DETAIL_ROWS:]:
-                key_vals = {k: v for k, v in zip(keys_a, key_tuple)}
-                row_diffs.append(DiffRow(key_values=key_vals, status=RowStatus.MODIFIED))
-            modified_count = len(candidates)
-        else:
-            # Use Python hashing to determine which common rows actually differ
-            diffs = self._classify_rows(lookup_a, lookup_b, keys_a, non_key_cols, common_columns)
-            row_diffs.extend(diffs)
-            modified_count = sum(1 for d in diffs if d.status == RowStatus.MODIFIED)
-            matched_count = len(candidates) - modified_count
+        # A differing SQL fingerprint only nominates a candidate: it hashes the
+        # engine's text cast, so equal values can hash differently (125.00 vs
+        # 125.0000). Canonical values decide MODIFIED on every path (ADR-0001 §D3).
+        diffs = self._classify_rows(lookup_a, lookup_b, keys_a, non_key_cols, common_columns)
+        row_diffs.extend(diffs)
+        modified_count = sum(1 for d in diffs if d.status == RowStatus.MODIFIED)
+        matched_count += len(candidates) - modified_count
 
         added_count = sum(1 for r in row_diffs if r.status == RowStatus.ADDED)
         deleted_count = sum(1 for r in row_diffs if r.status == RowStatus.DELETED)

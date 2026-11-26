@@ -15,6 +15,7 @@ pytest.importorskip("duckdb", reason="duckdb package not installed")
 from dimer.connectors.duckdb.connector import DuckDBConnector
 from dimer.core.algorithms import (
     BisectionAlgorithm,
+    BloomPrefilterAlgorithm,
     CrossDbDiffAlgorithm,
     HashDiffAlgorithm,
     JoinDiffAlgorithm,
@@ -147,6 +148,36 @@ class TestPythonComparator:
         b = [{"id": 1, "amount": Decimal("125.0000")}]
         result = Diffcheck(FakeDocConnector(a), OtherFakeDocConnector(b), dict(CFG_A), dict(CFG_B)).compare()
         assert result.match is True
+
+    def test_hash_diff_same_engine_decimal_scale_is_not_a_difference(self, duck):
+        # SQL fingerprints hash the text cast, so 125.00 and 125.0000 hash
+        # differently; canonical values must still decide the verdict.
+        _load(duck, "t_a", [(1, Decimal("125.00")), (2, Decimal("7.50"))], ddl="id INTEGER, amount DECIMAL(10,2)")
+        _load(duck, "t_b", [(1, Decimal("125.0000")), (2, Decimal("7.5100"))], ddl="id INTEGER, amount DECIMAL(10,4)")
+        result = HashDiffAlgorithm(duck, duck, dict(CFG_A), dict(CFG_B)).run()
+        assert result.error is None
+        assert _modified_ids(result) == [2]
+        assert result.summary.modified_count == 1
+        assert result.summary.matched_count == 1
+
+    def test_bloom_leaves_differently_declared_columns_out_of_the_hash(self, duck):
+        # BLOOM never fetches values, so it can't verify a differing text hash;
+        # a scale-only difference must not be reported as a definite MODIFIED.
+        ddl = "id INTEGER, amount DECIMAL(10,{}), c1 VARCHAR"
+        _load(duck, "t_a", [(1, Decimal("125.00"), "x"), (2, Decimal("7.50"), "old")], ddl=ddl.format(2))
+        _load(duck, "t_b", [(1, Decimal("125.0000"), "x"), (2, Decimal("7.5000"), "new")], ddl=ddl.format(4))
+        result = BloomPrefilterAlgorithm(duck, duck, dict(CFG_A), dict(CFG_B)).run()
+        assert result.error is None
+        assert result.metadata["unhashed_columns"] == ["amount"]
+        assert _modified_ids(result) == [2]  # c1 is still hashed
+        assert result.summary.modified_count == 1
+
+    def test_bloom_hashes_all_columns_when_declarations_match(self, duck):
+        _load(duck, "t_a", [(1, "x", "v")])
+        _load(duck, "t_b", [(1, "x", "changed")])
+        result = BloomPrefilterAlgorithm(duck, duck, dict(CFG_A), dict(CFG_B)).run()
+        assert result.metadata["unhashed_columns"] == []
+        assert _modified_ids(result) == [1]
 
     def test_full_fetch_decimal_scale_and_null(self):
         a = [{"id": 1, "amount": Decimal("125.00"), "c": None}, {"id": 2, "amount": 1, "c": None}]
