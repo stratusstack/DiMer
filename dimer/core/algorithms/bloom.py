@@ -16,9 +16,28 @@ from dimer.core.algorithms.base import (
     _supports_sql,
     _validate_identifier,
 )
-from dimer.core.models import DiffAlgorithm, DiffResult, DiffRow, DiffRun, RowStatus
+from dimer.core.models import (
+    Assurance,
+    ComparisonPurpose,
+    Coverage,
+    DiffAlgorithm,
+    DiffResult,
+    DiffRow,
+    DiffRun,
+    RowStatus,
+)
 
 logger = structlog.get_logger(__name__)
+
+
+def _declared_type(col: Any) -> Tuple[str, Optional[int]]:
+    """(common type, scale) — what decides how a column's values cast to text."""
+    scale = col.scale
+    try:
+        scale = None if scale is None or scale != scale else int(scale)  # NaN / pd.NA → None
+    except (TypeError, ValueError):
+        scale = None
+    return (str(col.data_type).lower(), scale)
 
 
 class BloomFilter:
@@ -84,11 +103,19 @@ class BloomPrefilterAlgorithm(BaseAlgorithm):
     hash client-side; two such connectors are hash-comparable.
 
     ``DiffRun.metadata`` keys: bloom_fpr, bloom_bits_per_side,
-    bloom_hash_count, hash_comparable, definite_added, definite_deleted,
+    bloom_hash_count, hash_comparable, unhashed_columns (SQL columns left
+    out of the row hash because their declared type or scale differs
+    between the sides), definite_added, definite_deleted,
     definite_modified, prefilter (always True).
     """
 
-    def run(self) -> DiffRun:
+    ALGORITHM = DiffAlgorithm.BLOOM
+    PURPOSE = ComparisonPurpose.PREFILTER
+    ASSURANCE = Assurance.PROBABILISTIC
+    COVERAGE = Coverage.FULL
+    REQUIRES_KEYS = True
+
+    def _run(self) -> DiffRun:
         start = time.time()
         fpr: float = self._left_config.get('bloom_fpr', BLOOM_DEFAULT_FPR)  # type: ignore[attr-defined]
 
@@ -141,6 +168,25 @@ class BloomPrefilterAlgorithm(BaseAlgorithm):
         # Hash comparability follows the HASH_DIFF rule
         hash_comparable = type(self._left_connector) is type(self._right_connector)
 
+        # SQL fingerprints hash the engine's text cast, and BLOOM never fetches
+        # values to verify a differing hash. Equal values of differently declared
+        # columns (NUMERIC(10,2) vs NUMERIC(10,4)) cast to different text, so such
+        # columns are left out of the hash to keep every reported MODIFIED certain.
+        unhashed_columns: List[str] = []
+        if hash_comparable and _supports_sql(self._left_connector):
+            decl_a = {c.name.lower(): _declared_type(c) for c in metadata_a.columns}
+            decl_b = {c.name.lower(): _declared_type(c) for c in metadata_b.columns}
+            unhashed_columns = [
+                c for c in non_key_cols if decl_a[c.lower()] != decl_b[c.lower()]
+            ]
+            if unhashed_columns:
+                logger.warning(
+                    f"Columns left out of the BLOOM row hash (declared types differ): {unhashed_columns}"
+                )
+                skip = {c.lower() for c in unhashed_columns}
+                non_key_cols = [c for c in non_key_cols if c.lower() not in skip]
+                non_key_cols_b = [c for c in non_key_cols_b if c.lower() not in skip]
+
         logger.info("Fetching key + row hash from both sources (narrow fetch)")
         rows_a = self._fetch_key_hashes(
             self._left_connector, table_a, keys_a, non_key_cols, case_a
@@ -149,6 +195,9 @@ class BloomPrefilterAlgorithm(BaseAlgorithm):
             self._right_connector, table_b, keys_b, non_key_cols_b, case_b
         )
         count_a, count_b = len(rows_a), len(rows_b)
+        # Validates key rules only (ADR-0001 §D4); the filters below use the raw rows
+        self._index_rows(rows_a, keys_a, table_a)
+        self._index_rows(rows_b, keys_b, table_b)
         logger.info(f"Narrow fetch complete — source: {count_a} rows, target: {count_b} rows")
 
         # Build (key string, key|hash string) pairs per side
@@ -216,6 +265,7 @@ class BloomPrefilterAlgorithm(BaseAlgorithm):
                 "bloom_bits_per_side": bloom_keyhash_a.bit_count,
                 "bloom_hash_count": bloom_keyhash_a.hash_count,
                 "hash_comparable": hash_comparable,
+                "unhashed_columns": unhashed_columns,
                 "definite_added": definite_added,
                 "definite_deleted": definite_deleted,
                 "definite_modified": definite_modified,
