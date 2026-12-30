@@ -11,9 +11,10 @@ class YugabyteConnector(PostgreSQLConnector):
     """YugabyteDB YSQL implementation.
 
     YSQL is a fork of the actual PostgreSQL query layer, so every connection
-    method, metadata query, and SQL dialect entry (including the aggregate
-    hash used by BISECTION) is inherited from the PostgreSQL connector
-    unchanged.  Only the default port differs.
+    method, metadata query, and SQL dialect entry is inherited from the
+    PostgreSQL connector, except the segment hash: it needs the BIT_XOR
+    aggregate from PostgreSQL 14, and clusters may be based on an older
+    version. BISECTION is therefore unsupported here.
 
     SKETCH_FUNCS (UC3) is also inherited unchanged: YugabyteDB's ``hll``
     extension *can* be installed (`CREATE EXTENSION hll`, unlike
@@ -27,3 +28,4 @@ class YugabyteConnector(PostgreSQLConnector):
     """
 
     DEFAULT_PORT = 5433
+    DIALECTS = {k: v for k, v in PostgreSQLConnector.DIALECTS.items() if k != "aggregate_hash"}

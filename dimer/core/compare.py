@@ -4,7 +4,7 @@ External callers import ``Diffcheck`` and the module-level constants from here.
 The actual algorithm implementations live in ``dimer.core.algorithms``.
 """
 
-from typing import Any
+from typing import Any, NamedTuple
 
 import structlog
 
@@ -35,7 +35,7 @@ from dimer.core.algorithms.base import (
     BaseAlgorithm,
     _supports_sql,
 )
-from dimer.core.models import ComparisonConfig, DiffRun
+from dimer.core.models import ComparisonConfig, DiffAlgorithm, DiffRun
 
 logger = structlog.get_logger(__name__)
 
@@ -52,6 +52,8 @@ _ALGORITHM_FLAGS = (
 
 __all__ = [
     "Diffcheck",
+    "AutomaticChoice",
+    "automatic_choice",
     "MAX_DETAIL_ROWS",
     "CROSS_DB_ROW_LIMIT",
     "BISECTION_DEFAULT_SEGMENTS",
@@ -64,6 +66,29 @@ __all__ = [
     "PROFILE_DEFAULT_NUMERIC_TOLERANCE",
     "SKETCH_DEFAULT_RELATIVE_TOLERANCE",
 ]
+
+
+class AutomaticChoice(NamedTuple):
+    """The algorithm a row-level diff uses when none is requested, and why."""
+
+    algorithm: DiffAlgorithm
+    reason: str
+
+
+def automatic_choice(left: Any, right: Any) -> AutomaticChoice:
+    """JOIN_DIFF when one connection can query both tables, HASH_DIFF otherwise.
+
+    Runs no queries. ``Diffcheck.compare()`` and the CLI both use this, so
+    what the CLI announces is what runs.
+    """
+    if not (_supports_sql(left) and _supports_sql(right)):
+        return AutomaticChoice(DiffAlgorithm.HASH_DIFF, "not both SQL sources")
+    blocker = left.join_blocker(right)
+    if blocker:
+        return AutomaticChoice(DiffAlgorithm.HASH_DIFF, blocker)
+    if left.connected_database() != right.connected_database():
+        return AutomaticChoice(DiffAlgorithm.JOIN_DIFF, "same server, joined across databases")
+    return AutomaticChoice(DiffAlgorithm.JOIN_DIFF, "same server and database")
 
 
 class Diffcheck:
@@ -106,21 +131,6 @@ class Diffcheck:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
-
-    def _is_same_instance(self) -> bool:
-        """True when both connectors point to the same host and database.
-
-        JOIN_DIFF requires running SQL joins on one connection, so non-SQL
-        connectors (document stores) are never treated as same-instance.
-        """
-        if not (_supports_sql(self._left_connector) and _supports_sql(self._right_connector)):
-            return False
-        return (
-            self._left_connector.connection_config.host
-            == self._right_connector.connection_config.host
-            and self._left_connector.connection_config.database
-            == self._right_connector.connection_config.database
-        )
 
     def _make_algorithm(self, cls) -> BaseAlgorithm:
         """Instantiate any algorithm class with the stored connectors and configs."""
@@ -188,7 +198,7 @@ class Diffcheck:
 
         # Sampling is an explicit opt-in; only valid for cross-database comparisons
         if flags == ['use_sampling']:
-            if self._is_same_instance():
+            if automatic_choice(self._left_connector, self._right_connector).algorithm == DiffAlgorithm.JOIN_DIFF:
                 raise ValueError(
                     "Sampling is only supported for cross-database comparisons; "
                     "both tables are on the same instance (use the default JOIN_DIFF)"
@@ -201,13 +211,12 @@ class Diffcheck:
             )
             return self._make_algorithm(SampledAlgorithm).run()
 
-        # Automatic routing based on instance topology
-        if self._is_same_instance():
-            logger.info("Same database instance — using JOIN-based comparison")
+        # Nothing requested: join if one connection can reach both tables
+        choice = automatic_choice(self._left_connector, self._right_connector)
+        logger.info(f"{choice.algorithm.value} selected automatically — {choice.reason}")
+        if choice.algorithm == DiffAlgorithm.JOIN_DIFF:
             return self._make_algorithm(JoinDiffAlgorithm).run()
-        else:
-            logger.info("Different database instances — using hash-diff comparison")
-            return self._make_algorithm(HashDiffAlgorithm).run()
+        return self._make_algorithm(HashDiffAlgorithm).run()
 
     def compare_schema_only(self) -> DiffRun:
         """Run the SCHEMA_DIFF algorithm directly (UC2 — structure compare).

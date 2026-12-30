@@ -24,7 +24,9 @@ class SnowflakeConnector(DataSourceConnector):
     # Snowflake-specific configuration
     DEFAULT_WAREHOUSE = "COMPUTE_WH"
     DEFAULT_ROLE = "PUBLIC"
+    DEFAULT_SCHEMA = "PUBLIC"
     MAX_SAMPLE_ROWS = 100000
+    JOIN_SCOPE = "server"  # host is the account; queries can cross its databases
     IDENTIFIER_CASE = "upper"  # Snowflake stores unquoted identifiers as uppercase
     DIALECTS = {
         "hash": "HASH({COL})",
@@ -448,8 +450,17 @@ class SnowflakeConnector(DataSourceConnector):
             finally:
                 cursor.close()
 
+    def get_metadata_in_database(
+        self, table_name: str, schema_name: Optional[str], database_name: str
+    ) -> TableMetadata:
+        """Any database in the account that the role can see."""
+        return self.get_table_metadata(table_name, schema_name, database_name)
+
     def get_table_metadata(
-        self, table_name: str, schema_name: Optional[str] = None
+        self,
+        table_name: str,
+        schema_name: Optional[str] = None,
+        database_name: Optional[str] = None,
     ) -> TableMetadata:
         """
         Snowflake-specific metadata extraction using INFORMATION_SCHEMA.
@@ -457,14 +468,19 @@ class SnowflakeConnector(DataSourceConnector):
         Args:
             table_name: Name of the table
             schema_name: Optional schema name
+            database_name: Optional database; the connected one by default
 
         Returns:
             TableMetadata object with comprehensive table information
         """
         schema = schema_name or self.connection_config.schema_name or "PUBLIC"
+        # INFORMATION_SCHEMA exists per database, so prefix it to look elsewhere
+        catalog = ""
+        if database_name:
+            catalog = '"' + database_name.upper().replace('"', '""') + '".'
 
         # Query for column metadata
-        columns_query = """
+        columns_query = f"""
         SELECT 
             COLUMN_NAME,
             DATA_TYPE,
@@ -474,7 +490,7 @@ class SnowflakeConnector(DataSourceConnector):
             NUMERIC_PRECISION,
             NUMERIC_SCALE,
             COMMENT
-        FROM INFORMATION_SCHEMA.COLUMNS 
+        FROM {catalog}INFORMATION_SCHEMA.COLUMNS 
         WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
         ORDER BY ORDINAL_POSITION
         """
@@ -502,12 +518,12 @@ class SnowflakeConnector(DataSourceConnector):
             columns.append(column)
 
         # Query for table statistics
-        stats_query = """
+        stats_query = f"""
         SELECT 
             ROW_COUNT,
             BYTES,
             LAST_ALTERED
-        FROM INFORMATION_SCHEMA.TABLES 
+        FROM {catalog}INFORMATION_SCHEMA.TABLES 
         WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
         """
 

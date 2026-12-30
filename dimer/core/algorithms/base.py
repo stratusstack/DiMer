@@ -24,6 +24,7 @@ from dimer.core.models import (
     RowStatus,
     TableMetadata,
 )
+from dimer.core.table_names import TableNameError, get_sql_table_metadata
 
 logger = structlog.get_logger(__name__)
 
@@ -254,7 +255,7 @@ class BaseAlgorithm(ABC):
         else:
             try:
                 result = self._run()
-            except KeyValidationError as e:
+            except (KeyValidationError, TableNameError) as e:
                 result = DiffRun(match=False, error=str(e), algorithm=self.ALGORITHM)
         return self._label(result)
 
@@ -364,8 +365,16 @@ class BaseAlgorithm(ABC):
     # ------------------------------------------------------------------
 
     def get_schema_metadata(self, conn, table_name: str) -> Optional[TableMetadata]:
-        """Get comprehensive table metadata including columns, types, and constraints."""
+        """Get comprehensive table metadata including columns, types, and constraints.
+
+        Raises ``TableNameError`` (reported as ``DiffRun.error``) when a SQL
+        table can't be found; other failures are logged and return None.
+        """
         try:
+            if _supports_sql(conn):
+                return get_sql_table_metadata(conn, table_name)
+
+            # Non-SQL names may contain dots of their own; the connector sorts them out
             if '.' in table_name:
                 schema, table = table_name.split('.', 1)
                 schema = schema.strip('"')
@@ -376,6 +385,8 @@ class BaseAlgorithm(ABC):
 
             return conn.get_table_metadata(table, schema)
 
+        except TableNameError:
+            raise
         except Exception as e:
             logger.error(f"Failed to get schema metadata for {table_name}: {e}", exc_info=True)
             return None

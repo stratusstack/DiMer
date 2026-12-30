@@ -2,6 +2,7 @@
 
 from typing import Optional
 
+from dimer.core.compare import AutomaticChoice
 from dimer.core.models import Assurance, ComparisonPurpose, DiffAlgorithm, DiffRun, SearchRun
 from dimer.cli.console import _bold, _cyan, _dim, _green, _red, _yellow
 from dimer.cli.decisions import DiffChoices, needs_join_keys, requested_algorithm
@@ -43,19 +44,29 @@ def _algorithm_line(c: DiffChoices) -> Optional[str]:
     return None
 
 
-def display_diff_plan(src1: str, src2: str, c: DiffChoices) -> None:
+def _database_note(database: Optional[str]) -> str:
+    return f"  {_dim(f'(database {database})')}" if database else ""
+
+
+def display_diff_plan(
+    src1: str,
+    src2: str,
+    c: DiffChoices,
+    default: AutomaticChoice,
+    database1: Optional[str] = None,
+    database2: Optional[str] = None,
+) -> None:
     """Confirmation summary shown before the user is asked to run the diff."""
     print()
     print("  " + "─" * 54)
-    print(f"  Source  : {_cyan(src1):<20} {_bold(c.fq1)}")
-    print(f"  Target  : {_cyan(src2):<20} {_bold(c.fq2)}")
+    print(f"  Source  : {_cyan(src1):<20} {_bold(c.fq1)}{_database_note(database1)}")
+    print(f"  Target  : {_cyan(src2):<20} {_bold(c.fq2)}{_database_note(database2)}")
     if needs_join_keys(c):
         print(f"  Keys    : {', '.join(c.keys1)}  ←→  {', '.join(c.keys2)}")
     else:
         print(f"  Keys    : {_dim('— (not needed for this algorithm)')}")
-    algorithm_line = _algorithm_line(c)
-    if algorithm_line:
-        print(f"  Algorithm: {algorithm_line}")
+    algorithm_line = _algorithm_line(c) or f"{default.algorithm.value}  (automatic: {default.reason})"
+    print(f"  Algorithm: {algorithm_line}")
     print("  " + "─" * 54)
 
 

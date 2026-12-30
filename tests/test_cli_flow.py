@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 import pytest
 import structlog
 
+from dimer.core.base import DataSourceConnector
 from dimer.core.compare import (
     BISECTION_DEFAULT_THRESHOLD,
     BLOOM_DEFAULT_FPR,
@@ -41,7 +42,15 @@ _ENV = {
 
 class FakeConnector:
     SUPPORTS_SQL = True
+    DIALECTS = {"aggregate_hash": "BIT_XOR({COL})"}
     connection_method_used = None
+
+    # The real reach rule, so these sessions exercise it
+    JOIN_SCOPE = "database"
+    connected_database = DataSourceConnector.connected_database
+    join_blocker = DataSourceConnector.join_blocker
+    get_metadata_in_database = DataSourceConnector.get_metadata_in_database
+    _server_id = DataSourceConnector._server_id
 
     def __init__(self, host: str, database: str, row_count: Optional[int] = 10):
         self.connection_config = SimpleNamespace(host=host, database=database, port=None)
@@ -70,6 +79,7 @@ class Session:
         self.prompts: List[str] = []
         self.compare_calls: List[Dict[str, Any]] = []
         self.search_calls: List[Any] = []
+        self.configs: List[Any] = []
         self.output = ""
 
     @property
@@ -123,9 +133,12 @@ def run_cli(monkeypatch, capsys):
         monkeypatch.setattr("dotenv.main.find_dotenv", lambda *a, **k: "")
         monkeypatch.setattr("sys.argv", ["dimer-diff"])
         monkeypatch.setattr("builtins.input", fake_input)
-        monkeypatch.setattr(
-            ConnectorFactory, "create_connector", staticmethod(lambda *a, **k: pending.pop(0))
-        )
+
+        def fake_create(source_type, cfg, *a, **k):
+            session.configs.append(cfg)
+            return pending.pop(0)
+
+        monkeypatch.setattr(ConnectorFactory, "create_connector", staticmethod(fake_create))
         monkeypatch.setattr(Diffcheck, "compare", fake_compare)
         monkeypatch.setattr(ValueSearch, "search", fake_search)
 
@@ -153,7 +166,8 @@ def cross_engine_pair(row_count: Optional[int] = 10) -> List[FakeConnector]:
 
 
 # Answer fragments, in the order the CLI asks.
-SF_TO_SF = [SNOWFLAKE, SNOWFLAKE]
+SF_TO_SF = [SNOWFLAKE, SNOWFLAKE, "", ""]  # Enter twice: keep the .env database
+PG_TO_PG = [POSTGRES, POSTGRES]
 PG_TO_SF = [POSTGRES, SNOWFLAKE]
 DIFF_TASK = [""]
 TABLES = ["public.orders", "PUBLIC.ORDERS"]
@@ -201,6 +215,47 @@ class TestSameInstance:
 
         assert s.db1 == BASE_1
         assert s.asked("BLOOM") and s.asked("BISECTION") and s.asked("SAMPLED")
+
+
+    def test_default_algorithm_is_announced(self, run_cli):
+        s = run_cli(SF_TO_SF + DIFF_TASK + TABLES + ROW_LEVEL + RUN_NO_SAVE_AND_QUIT, same_instance_pair())
+        assert "Algorithm: JOIN_DIFF  (automatic: same server and database)" in s.output
+
+
+class TestDatabasePerTarget:
+    PAIR = staticmethod(lambda: [FakeConnector("pg.internal", "source_a"), FakeConnector("pg.internal", "source_b")])
+
+    def test_each_target_connects_to_its_own_database(self, run_cli):
+        s = run_cli(PG_TO_PG + ["source_a", "source_b"] + DIFF_TASK + TABLES + ROW_LEVEL + ["", "", ""]
+                    + RUN_NO_SAVE_AND_QUIT, self.PAIR())
+
+        assert [c.database for c in s.configs] == ["source_a", "source_b"]
+        assert "Algorithm: HASH_DIFF  (automatic: different databases)" in s.output
+        assert "(database source_a)" in s.output and "(database source_b)" in s.output
+
+    def test_enter_keeps_the_env_database(self, run_cli):
+        s = run_cli(SF_TO_SF + DIFF_TASK + TABLES + ROW_LEVEL + RUN_NO_SAVE_AND_QUIT, same_instance_pair())
+        assert [c.database for c in s.configs] == ["ANALYTICS", "ANALYTICS"]
+
+    def test_not_asked_for_different_source_types(self, run_cli):
+        s = run_cli(PG_TO_SF + DIFF_TASK + TABLES + ["y", ""] + RUN_NO_SAVE_AND_QUIT, cross_engine_pair())
+        assert not s.asked("Target 1") and not s.asked("Target 2")
+
+    def test_name_in_another_database_is_reported_and_the_loop_continues(self, run_cli):
+        tables = ["source_b.public.customer", "public.customer"]
+        s = run_cli(PG_TO_PG + ["source_a", "source_b"] + DIFF_TASK + tables + NO_SCHEMA_DIFF + NO_AGGREGATE + ["n"],
+                    self.PAIR())
+
+        assert "Connect this target to 'source_b'" in s.output
+        assert s.compare_calls == []
+
+    def test_bisection_is_not_offered_without_a_segment_hash(self, run_cli):
+        pair = self.PAIR()
+        pair[1].DIALECTS = {}
+        s = run_cli(PG_TO_PG + ["source_a", "source_b"] + DIFF_TASK + TABLES + ROW_LEVEL + ["", ""]
+                    + RUN_NO_SAVE_AND_QUIT, pair)
+        assert s.asked("BLOOM") and s.asked("SAMPLED")
+        assert not s.asked("BISECTION")
 
 
 class TestCrossDatabase:

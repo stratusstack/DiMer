@@ -5,13 +5,15 @@ own.  ``app.py`` asks the questions in order and fills in a ``DiffChoices``;
 the functions below say which questions apply and what is sent to
 ``Diffcheck``.
 
-When no algorithm is requested, the library picks one: JOIN_DIFF if both
-sides are the same instance, HASH_DIFF otherwise (``Diffcheck.compare()``).
+When no algorithm is requested, the library picks one with
+``automatic_choice()``: JOIN_DIFF if one connection can query both tables,
+HASH_DIFF otherwise.
 """
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
+from dimer.core.algorithms.bisection import supports_bisection
 from dimer.core.compare import (
     BISECTION_DEFAULT_THRESHOLD,
     BLOOM_DEFAULT_FPR,
@@ -57,20 +59,30 @@ class DiffChoices:
     sample_confidence: float = SAMPLED_DEFAULT_CONFIDENCE
 
 
-def is_same_instance(connector1: Any, connector2: Any) -> bool:
-    """True when both connectors point at the same host and database."""
-    cfg1, cfg2 = connector1.connection_config, connector2.connection_config
-    return cfg1.host == cfg2.host and cfg1.database == cfg2.database
-
-
 def needs_join_keys(choices: DiffChoices) -> bool:
     """Schema and aggregate diffs compare columns, not rows, so they need no keys."""
     return not (choices.use_schema_diff or choices.use_profile_diff or choices.use_sketch_diff)
 
 
-def offers_cross_database_options(choices: DiffChoices, same_instance: bool) -> bool:
-    """BLOOM, BISECTION and SAMPLED are offered only for a row-level diff across instances."""
-    return needs_join_keys(choices) and not choices.use_embedding and not same_instance
+def offers_cross_database_options(choices: DiffChoices, default: DiffAlgorithm) -> bool:
+    """BLOOM, BISECTION and SAMPLED are offered only as alternatives to a default HASH_DIFF."""
+    return (
+        needs_join_keys(choices)
+        and not choices.use_embedding
+        and default == DiffAlgorithm.HASH_DIFF
+    )
+
+
+def offers_bisection(connector1: Any, connector2: Any) -> bool:
+    """BISECTION needs both sides to hash whole segments in SQL, with the same engine.
+
+    Hashes from different engines never match, so every segment would be fetched.
+    """
+    return (
+        type(connector1) is type(connector2)
+        and supports_bisection(connector1)
+        and supports_bisection(connector2)
+    )
 
 
 def requested_algorithm(choices: DiffChoices) -> Optional[DiffAlgorithm]:

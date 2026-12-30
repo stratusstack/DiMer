@@ -1,6 +1,7 @@
 """DuckDB connector — embedded in-process OLAP database."""
 
 import json
+import os
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -26,11 +27,9 @@ class DuckDBConnector(DataSourceConnector):
     transient in-process database.
 
     .. note::
-        Two ``:memory:`` connectors each hold **independent** databases.
-        ``Diffcheck._is_same_instance()`` returns ``True`` for both (same
-        ``host == ":memory:"``) and will route to JOIN_DIFF, which will fail
-        at runtime because the tables exist in separate processes.  Comparing
-        two in-memory DuckDB databases is not supported.
+        Two ``:memory:`` connectors each hold **independent** databases, so
+        ``join_blocker()`` only allows JOIN_DIFF for the same file or the very
+        same in-memory connection.
     """
 
     DEFAULT_SCHEMA = "main"
@@ -53,6 +52,19 @@ class DuckDBConnector(DataSourceConnector):
         "median": "approx_quantile({COL}, 0.5)",
         "median_algorithm": "t-Digest",
     }
+
+    def join_blocker(self, other: Any) -> Optional[str]:
+        """One connection sees one file, or its own private in-memory database."""
+        if type(self) is not type(other):
+            return "different database types"
+        if self is other or (self.connection is not None and self.connection is other.connection):
+            return None
+        path_a, path_b = self.connection_config.host, other.connection_config.host
+        if path_a.startswith(":memory:") or path_b.startswith(":memory:"):
+            return "separate in-memory databases"
+        if os.path.realpath(path_a) != os.path.realpath(path_b):
+            return "different database files"
+        return None
 
     def get_required_params(self) -> List[str]:
         """DuckDB only needs the file path / ':memory:' in ``host``."""

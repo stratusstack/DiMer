@@ -11,15 +11,16 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-from dimer.core.compare import Diffcheck
+from dimer.core.compare import Diffcheck, automatic_choice
 from dimer.core.models import DiffRun
 from dimer.core.search import VALUE_SEARCH_DEFAULT_MAX_VALUES, ValueSearch
+from dimer.core.table_names import TableNameError
 from dimer.cli.console import _bold, _cyan, _dim, _red, configure_logging, dev_mode
 from dimer.cli.decisions import (
     DiffChoices,
     build_comparison_configs,
-    is_same_instance,
     needs_join_keys,
+    offers_bisection,
     offers_cross_database_options,
 )
 from dimer.cli.display import (
@@ -43,7 +44,7 @@ from dimer.cli.prompts import (
     select_source,
 )
 from dimer.cli.saving import save_run
-from dimer.cli.sources import connect_with_retry, verify_config_loop
+from dimer.cli.sources import DATABASE_PER_TARGET, connect_with_retry, verify_config_loop
 
 
 def _yes(prompt: str) -> bool:
@@ -76,12 +77,14 @@ def main() -> None:
             )
 
         display_step("\n── Step 3: Establish connections ──────────────────────────")
-        connector1 = connect_with_retry(src1, "Target 1")
+        # Both targets read the same .env variables, so let each pick its own database
+        ask_database = src1 == src2 and src1 in DATABASE_PER_TARGET
+        connector1 = connect_with_retry(src1, "Target 1", ask_database)
         if connector1 is None:
             print(_dim("  Exiting."))
             return
 
-        connector2 = connect_with_retry(src2, "Target 2")
+        connector2 = connect_with_retry(src2, "Target 2", ask_database)
         if connector2 is None:
             print(_dim("  Exiting."))
             return
@@ -136,7 +139,7 @@ def collect_diff_choices(connector1: Any, src1: str, connector2: Any, src2: str)
     # Embedding similarity applies to vector columns regardless of topology.
     c.use_embedding, c.vector_column, c.embedding_metric, c.embedding_threshold = prompt_embedding()
 
-    if not offers_cross_database_options(c, is_same_instance(connector1, connector2)):
+    if not offers_cross_database_options(c, automatic_choice(connector1, connector2).algorithm):
         return c
 
     # Each of these is an alternative to the default full diff; the first "yes" ends the questions.
@@ -144,9 +147,10 @@ def collect_diff_choices(connector1: Any, src1: str, connector2: Any, src2: str)
     if c.use_bloom:
         return c
 
-    c.use_bisection, c.bisection_key, c.bisection_threshold = prompt_bisection(
-        c.fq1, c.fq2, c.keys1, meta1.row_count, meta2.row_count
-    )
+    if offers_bisection(connector1, connector2):
+        c.use_bisection, c.bisection_key, c.bisection_threshold = prompt_bisection(
+            c.fq1, c.fq2, c.keys1, meta1.row_count, meta2.row_count
+        )
     if c.use_bisection:
         return c
 
@@ -156,8 +160,16 @@ def collect_diff_choices(connector1: Any, src1: str, connector2: Any, src2: str)
 
 def run_diff(connector1: Any, src1: str, connector2: Any, src2: str) -> None:
     """Collect the choices for one diff, confirm, run it, show it and offer to save it."""
-    choices = collect_diff_choices(connector1, src1, connector2, src2)
-    display_diff_plan(src1, src2, choices)
+    try:
+        choices = collect_diff_choices(connector1, src1, connector2, src2)
+    except TableNameError as exc:
+        print(f"    {_red('✗')}  {exc}")
+        return
+
+    display_diff_plan(
+        src1, src2, choices, automatic_choice(connector1, connector2),
+        connector1.connection_config.database, connector2.connection_config.database,
+    )
 
     if not _yes("\n  Run diff? [Y/n]: "):
         print(_dim("  Skipped."))

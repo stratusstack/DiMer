@@ -13,6 +13,7 @@ from dimer.core.compare import (
     SKETCH_DEFAULT_RELATIVE_TOLERANCE,
 )
 from dimer.core.models import SearchMode, TableMetadata
+from dimer.core.table_names import TableNameError, get_sql_table_metadata
 from dimer.cli.sources import FQ_HINTS, SUPPORTED_SOURCES
 from dimer.cli.console import _bold, _cyan, _dim, _green, _red, _yellow
 
@@ -49,9 +50,9 @@ def prompt_fq_table(source_type: str, label: str) -> str:
         print(f"    {_red('Table name cannot be empty.')}")
 
 
-def _parse_fq_table(fq_table: str) -> Tuple[Optional[str], str]:
+def _parse_non_sql_name(fq_table: str) -> Tuple[Optional[str], str]:
     """
-    Split a fully-qualified table identifier into (schema, table).
+    Split a non-SQL source's name into (schema, table).
 
     Handles:
       - "table"              → (None, "table")
@@ -76,13 +77,18 @@ def detect_or_prompt_keys(connector, fq_table: str, label: str) -> Tuple[List[st
     Returns:
         (keys, metadata)
     """
-    schema, table = _parse_fq_table(fq_table)
     detected: List[str] = []
 
     print(f"\n  Detecting join keys for {_bold(label)} ({_cyan(fq_table)})...")
     try:
-        metadata = connector.get_table_metadata(table, schema_name=schema)
+        if getattr(connector, "SUPPORTS_SQL", True):
+            metadata = get_sql_table_metadata(connector, fq_table)
+        else:
+            schema, table = _parse_non_sql_name(fq_table)
+            metadata = connector.get_table_metadata(table, schema_name=schema)
         detected = [col.name for col in metadata.columns if col.is_primary_key]
+    except TableNameError:
+        raise  # the caller reports it and lets the user try again
     except Exception as e:
         print(f"    {_red('✗')}  Could not read table metadata for {fq_table}: {e}")
         raise

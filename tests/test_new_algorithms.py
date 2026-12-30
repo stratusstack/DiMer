@@ -359,7 +359,8 @@ class TestNewConnectorRegistration:
         from dimer.connectors.yugabyte.connector import YugabyteConnector
 
         assert issubclass(YugabyteConnector, PostgreSQLConnector)
-        assert YugabyteConnector.DIALECTS == PostgreSQLConnector.DIALECTS
+        expected = {k: v for k, v in PostgreSQLConnector.DIALECTS.items() if k != "aggregate_hash"}
+        assert YugabyteConnector.DIALECTS == expected
         assert YugabyteConnector.DEFAULT_PORT == 5433
 
     def test_tidb_inherits_mysql_dialect(self):

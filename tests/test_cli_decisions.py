@@ -7,8 +7,8 @@ import pytest
 from dimer.cli.decisions import (
     DiffChoices,
     build_comparison_configs,
-    is_same_instance,
     needs_join_keys,
+    offers_bisection,
     offers_cross_database_options,
     requested_algorithm,
 )
@@ -17,21 +17,8 @@ from dimer.core.models import DiffAlgorithm
 pytestmark = pytest.mark.unit
 
 
-def connector(host, database):
-    return SimpleNamespace(connection_config=SimpleNamespace(host=host, database=database))
-
-
 def choices(**overrides) -> DiffChoices:
     return DiffChoices(fq1="a.t", fq2="b.t", keys1=["id"], keys2=["id"], **overrides)
-
-
-class TestSameInstance:
-    def test_same_host_and_database(self):
-        assert is_same_instance(connector("h", "db"), connector("h", "db"))
-
-    @pytest.mark.parametrize("other", [connector("h", "other"), connector("other", "db")])
-    def test_different_host_or_database(self, other):
-        assert not is_same_instance(connector("h", "db"), other)
 
 
 class TestWhichQuestionsAreAsked:
@@ -42,15 +29,27 @@ class TestWhichQuestionsAreAsked:
     def test_row_level_diffs_need_join_keys(self):
         assert needs_join_keys(choices())
 
-    def test_cross_database_options_only_across_instances(self):
-        assert offers_cross_database_options(choices(), same_instance=False)
-        assert not offers_cross_database_options(choices(), same_instance=True)
+    def test_cross_database_options_only_as_alternatives_to_hash_diff(self):
+        assert offers_cross_database_options(choices(), DiffAlgorithm.HASH_DIFF)
+        assert not offers_cross_database_options(choices(), DiffAlgorithm.JOIN_DIFF)
+
+    def test_bisection_needs_the_same_engine_and_a_segment_hash(self):
+        class OtherEngine(SimpleNamespace):
+            pass
+
+        capable = SimpleNamespace(DIALECTS={"aggregate_hash": "X({COL})"})
+        no_hash = SimpleNamespace(DIALECTS={})
+        non_sql = SimpleNamespace(SUPPORTS_SQL=False)
+        assert offers_bisection(capable, capable)
+        assert not offers_bisection(capable, no_hash)
+        assert not offers_bisection(capable, OtherEngine(DIALECTS=capable.DIALECTS))
+        assert not offers_bisection(non_sql, capable)
 
     @pytest.mark.parametrize(
         "flag", ["use_schema_diff", "use_profile_diff", "use_sketch_diff", "use_embedding"]
     )
     def test_an_earlier_choice_closes_the_cross_database_options(self, flag):
-        assert not offers_cross_database_options(choices(**{flag: True}), same_instance=False)
+        assert not offers_cross_database_options(choices(**{flag: True}), DiffAlgorithm.HASH_DIFF)
 
 
 class TestRequestedAlgorithm:

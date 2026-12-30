@@ -12,6 +12,7 @@ from dimer.core.models import (
     ConnectionMethod,
     TableMetadata,
 )
+from dimer.core.table_names import TableNameError, split_table_name
 from dimer.core.types import DataTypeMapper
 
 logger = structlog.get_logger(__name__)
@@ -22,6 +23,7 @@ class MySQLConnector(DataSourceConnector):
 
     # MySQL-specific configuration
     DEFAULT_PORT = 3306
+    JOIN_SCOPE = "server"  # names are database.table, readable from any connection
     DEFAULT_CHARSET = "utf8mb4"
     MAX_SAMPLE_ROWS = 100000
     DIALECTS = {
@@ -44,6 +46,20 @@ class MySQLConnector(DataSourceConnector):
     # TiDB overrides this with its native APPROX_COUNT_DISTINCT/
     # APPROX_PERCENTILE — see tidb/connector.py. See ALGO.md §SKETCH_DIFF.
     SKETCH_FUNCS: Dict[str, str] = {}
+
+    def qualified_name(self, name: str) -> str:
+        """MySQL has no schema level: ``database.table``."""
+        extra, database, table = split_table_name(name)
+        if extra:
+            raise TableNameError(f"Invalid MySQL table name {name!r}: expected database.table")
+        return f"{database or self.connected_database()}.{table}"
+
+    def get_metadata_in_database(
+        self, table_name: str, schema_name: Optional[str], database_name: str
+    ) -> TableMetadata:
+        raise TableNameError(
+            f"Invalid MySQL table name '{database_name}.{schema_name}.{table_name}': expected database.table"
+        )
 
     def get_required_params(self) -> List[str]:
         """Return list of required connection parameters for MySQL."""

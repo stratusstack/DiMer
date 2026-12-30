@@ -124,9 +124,21 @@ REQUIRED_VARS: Dict[str, List[str]] = {
     ],
 }
 
+# Sources whose connections are tied to one database that table names don't carry.
+# Comparing two databases of one of these needs a database per target.
+DATABASE_PER_TARGET: Dict[str, str] = {
+    "snowflake": "SNOWFLAKE_DATABASE",
+    "postgresql": "POSTGRES_DATABASE",
+    "cockroachdb": "COCKROACH_DATABASE",
+    "yugabyte": "YUGABYTE_DATABASE",
+}
+
 # Shown to the user when they are asked to enter the FQ table name
 FQ_HINTS: Dict[str, str] = {
-    "snowflake": "SCHEMA.TABLE              e.g. PUBLIC.ORDERS",
+    "snowflake": (
+        "SCHEMA.TABLE              e.g. PUBLIC.ORDERS\n"
+        "                          or   DATABASE.SCHEMA.TABLE"
+    ),
     "postgresql": "schema.table              e.g. public.orders",
     "mysql": "database.table            e.g. mydb.customers",
     "bigquery": (
@@ -404,15 +416,25 @@ def verify_config_loop(source_type: str, label: str) -> None:
         input()
 
 
-def connect_with_retry(source_type: str, label: str):
+def prompt_database(source_type: str, label: str) -> str:
+    """Ask which database a target connects to; Enter keeps the .env value."""
+    default = os.getenv(DATABASE_PER_TARGET[source_type], "")
+    return input(f"\n  {_bold(label)} database [{_dim(default)}]: ").strip() or default
+
+
+def connect_with_retry(source_type: str, label: str, ask_database: bool = False):
     """
     Build config, create connector, and connect — retrying on failure.
+    With ``ask_database``, first ask which database to use (again on each retry).
     Returns a connected connector, or None if the user declines to retry.
     """
     while True:
+        database = prompt_database(source_type, label) if ask_database else None
         print(f"\n  Connecting to {_cyan(source_type)} ({label})...", end=" ", flush=True)
         try:
             cfg = build_config(source_type)
+            if database:
+                cfg.database = database
             connector = ConnectorFactory.create_connector(source_type, cfg)
             connector.connect()
             method = (

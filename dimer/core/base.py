@@ -13,6 +13,7 @@ from dimer.core.models import (
     QueryResult,
     TableMetadata,
 )
+from dimer.core.table_names import TableNameError, split_table_name
 from dimer.metrics.collector import get_metrics_collector
 
 logger = structlog.get_logger(__name__)
@@ -26,6 +27,10 @@ class DataSourceConnector(ABC):
     MAX_RETRIES = 3
     CONNECTION_POOL_SIZE = 5
     RETRY_BACKOFF_FACTOR = 2.0
+
+    # How far one connection's queries can reach: "database" (only the connected
+    # database) or "server" (every database on the server or account).
+    JOIN_SCOPE = "database"
 
     def __init__(
         self,
@@ -93,6 +98,68 @@ class DataSourceConnector(ABC):
 
         if errors:
             raise ValueError("; ".join(errors))
+
+    # ------------------------------------------------------------------
+    # Reach: can one connection query both tables? (JOIN_DIFF)
+    # ------------------------------------------------------------------
+
+    def connected_database(self) -> Optional[str]:
+        """The database this connection is attached to, as the engine stores its name."""
+        database = self.connection_config.database
+        if database and getattr(self, "IDENTIFIER_CASE", "preserve") == "upper":
+            return database.upper()
+        return database
+
+    def join_blocker(self, other: Any) -> Optional[str]:
+        """Why one connection can't query both sides' tables; None when it can.
+
+        Permissions aren't checked here: finding out would need a query.
+        """
+        if type(self) is not type(other):
+            return "different database types"
+        if not getattr(self, "SUPPORTS_SQL", True):
+            return "not a SQL source"
+        if self._server_id() != other._server_id():
+            return "different servers"
+        if self.JOIN_SCOPE != "server" and self.connected_database() != other.connected_database():
+            return "different databases"
+        return None
+
+    def can_join_with(self, other: Any) -> bool:
+        """True when a single connection can query both sides' tables."""
+        return self.join_blocker(other) is None
+
+    def _server_id(self) -> tuple:
+        cfg = self.connection_config
+        port = getattr(cfg, "port", None) or getattr(self, "DEFAULT_PORT", None)
+        return (cfg.host.lower() if cfg.host else None, port)
+
+    def qualified_name(self, name: str) -> str:
+        """``name`` with this connection's database and schema filled in."""
+        database, schema, table = split_table_name(name)
+        schema = (
+            schema
+            or self.connection_config.schema_name
+            or getattr(self, "DEFAULT_SCHEMA", None)
+        )
+        return ".".join(p for p in (database or self.connected_database(), schema, table) if p)
+
+    def get_metadata_in_database(
+        self, table_name: str, schema_name: Optional[str], database_name: str
+    ) -> TableMetadata:
+        """Metadata for a table named with its database.
+
+        By default only the connected database can be read; engines whose
+        catalog can be queried across databases override this.
+        """
+        connected = self.connected_database()
+        if database_name != connected:
+            raise TableNameError(
+                f"{database_name}.{schema_name}.{table_name} is in database {database_name!r}, "
+                f"but this connection is to {connected!r}. Connect this target to "
+                f"{database_name!r} to compare that table."
+            )
+        return self.get_table_metadata(table_name, schema_name)
 
     @abstractmethod
     def get_required_params(self) -> List[str]:

@@ -27,6 +27,7 @@ class CockroachDBConnector(PostgreSQLConnector):
     """
 
     DEFAULT_PORT = 26257
+    JOIN_SCOPE = "server"  # unlike PostgreSQL, queries can cross databases
     DIALECTS = {
         **PostgreSQLConnector.DIALECTS,
         "aggregate_hash": "xor_agg(decode(md5({COL}), 'hex'))",

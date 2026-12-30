@@ -4,8 +4,8 @@ DiMer implements ten diff algorithms. Three are selected automatically based on 
 
 | Algorithm       | Selected when                              | Key characteristic                                      |
 | --------------- | ------------------------------------------ | ------------------------------------------------------- |
-| `JOIN_DIFF`     | Both tables on the same DB instance        | SQL JOINs only — no data leaves the DB                  |
-| `HASH_DIFF`     | Tables on different DB instances (default) | Narrow Phase 1 fetch; targeted Phase 2                  |
+| `JOIN_DIFF`     | One connection can query both tables ([`JOIN_SCOPE`](#join_scope-when-one-connection-can-query-both-tables)) | SQL JOINs only — no data leaves the DB                  |
+| `HASH_DIFF`     | No single connection can query both tables | Narrow Phase 1 fetch; targeted Phase 2                  |
 | `FULL_FETCH_DIFF` | Explicit fallback                          | Full table fetch into Python                            |
 | `BISECTION`     | Explicit opt-in                            | NTILE segment hashing; best for large tables            |
 | `SAMPLED`       | Explicit opt-in; cross-DB only             | Statistical sample — estimates diff rate with Wilson CI |
@@ -44,9 +44,9 @@ use_embedding=True?  (vector columns, e.g. pgvector)
                           └── Yes  →  BISECTION  (NTILE hashing; best for very large tables)
                           └── No
                                 └── use_sampling=True?
-                                      └── Yes  →  SAMPLED  (statistical sample; ValueError on a same-instance pair)
+                                      └── Yes  →  SAMPLED  (statistical sample; ValueError when one connection can query both tables)
                                       └── No
-                                            └── Same database instance?  (never true for non-SQL sources)
+                                            └── Can one connection query both tables?  (`automatic_choice()`; never for non-SQL sources)
                                                   └── Yes  →  JOIN_DIFF  (SQL JOINs; no data leaves the DB)
                                                   └── No   →  HASH_DIFF  (two-phase; default for cross-DB)
                                                                   └── (for debugging / comparison: FULL_FETCH_DIFF)
@@ -54,7 +54,8 @@ use_embedding=True?  (vector columns, e.g. pgvector)
 
 | Scenario | Recommended algorithm |
 |---|---|
-| Both tables on the same host | `JOIN_DIFF` (automatic) |
+| One connection can query both tables: same server and database, or any two databases on one Snowflake account, MySQL, TiDB or CockroachDB server | `JOIN_DIFF` (automatic) |
+| Same PostgreSQL or Yugabyte server, different databases | `HASH_DIFF` (automatic) |
 | Cross-DB, tables < 100k rows | `HASH_DIFF` (automatic) |
 | Cross-DB, same DB type (e.g. prod ↔ staging PostgreSQL) | `HASH_DIFF` (automatic) — identical rows cost only a hash |
 | Cross-DB, mixed DB types, < 1M rows | `HASH_DIFF` (automatic) |
@@ -137,13 +138,55 @@ their value is limited to memory shape, not bytes read.
 
 ## JOIN_DIFF
 
-**File:** `dimer/core/compare.py` → `compare_within_database()`
+**File:** `dimer/core/algorithms/join_diff.py` → `JoinDiffAlgorithm` (`Diffcheck.compare_within_database()`)
 
-**Used when:** both connectors share the same `host` and `database`.
+**Used when:** one connection can query both tables. Each connector's `JOIN_SCOPE` decides this.
+
+### JOIN_SCOPE: when one connection can query both tables
+
+`JOIN_SCOPE` is a class attribute on each connector. It says how far one connection's queries can reach:
+
+| `JOIN_SCOPE` | One connection can query | Connectors |
+|---|---|---|
+| `"database"` (default) | Tables in the database it is connected to | PostgreSQL, Yugabyte, BigQuery (project), Databricks (catalog) |
+| `"server"` | Tables in any database on the server or account | Snowflake, MySQL, TiDB, CockroachDB |
+| not used | Tables in the same database file, or on the same in-memory connection | DuckDB, which overrides `join_blocker()` |
+
+The default is the cautious choice: if it is too narrow for an engine, the diff still runs, as `HASH_DIFF`. BigQuery and Databricks keep it, so tables in different projects or catalogs use `HASH_DIFF`.
+
+**How the choice is made.** `join_blocker(other)` in `dimer/core/base.py` checks these in order and returns the first reason a join isn't possible, or `None` if it is:
+
+| Check | Reason returned |
+|---|---|
+| Both sides use the same connector class | `different database types` |
+| The connector supports SQL | `not a SQL source` |
+| Same host (ignoring case) and port (engine default if unset) | `different servers` |
+| Same database, checked unless the scope is `"server"` | `different databases` |
+
+`automatic_choice()` in `dimer/core/compare.py` picks `JOIN_DIFF` when there is no blocker and `HASH_DIFF` otherwise. The CLI calls the same function and shows the reason, e.g. `HASH_DIFF (automatic: different databases)`. Hosts are compared as text, so `localhost` and `127.0.0.1` count as different servers.
+
+**Examples**
+
+| Source → target | Algorithm |
+|---|---|
+| PostgreSQL `source_a` → `source_b`, same server | `HASH_DIFF` |
+| PostgreSQL, two schemas in `source_a` | `JOIN_DIFF` |
+| Snowflake `DB1` → `DB2`, same account | `JOIN_DIFF` |
+| Snowflake, two accounts | `HASH_DIFF` |
+
+**Joining across databases.** When the two connections are attached to different databases, `JOIN_DIFF`:
+
+1. Fully qualifies both table names (`DB1.PUBLIC.ORDERS`; `database.table` on MySQL and TiDB). Otherwise the target name would resolve in the source's database, and a table could be compared with itself.
+2. Reads each side's schema through its own connection.
+3. Checks that the source connection can read the target table. If it can't, the run fails with an access error. It never falls back to `HASH_DIFF`, because `join_blocker()` runs no queries and can't see permissions.
+
+**Adding a connector.** Set `JOIN_SCOPE = "server"` only if one connection can query every database on the server. If the engine's top-level namespace isn't `ConnectionConfig.database`, override `connected_database()` (Databricks returns the catalog). If its table names aren't `database.schema.table`, override `qualified_name()` (MySQL).
+
+Cross-database joins have not been run on a live Snowflake, MySQL, TiDB or CockroachDB server yet; the tests are in `tests/test_join_reach.py`.
 
 ### How it works
 
-All queries run on the left connector since both tables are reachable from a single connection. No data is fetched into Python except for the column-level detail of a small number of modified rows.
+All data queries run on the left connector, since both tables are reachable from that one connection. No data is fetched into Python except for the column-level detail of a small number of modified rows.
 
 **Step 1 — Schema metadata**
 
@@ -218,7 +261,7 @@ Full row values are fetched for both sides, then compared column-by-column by ca
 
 **File:** `dimer/core/compare.py` → `compare_hash_diff()`
 
-**Used when:** tables are on different DB instances (the default for cross-database diffs).
+**Used when:** no single connection can query both tables (see [`JOIN_SCOPE`](#join_scope-when-one-connection-can-query-both-tables)).
 
 ### How it works
 
@@ -343,11 +386,11 @@ Fetches the entire table from both sides before any comparison can begin. Memory
 
 **File:** `dimer/core/compare.py` → `compare_bisection()`
 
-**Used when:** `use_bisection=True` is set in the config, or the user opts in via the CLI prompt (auto-suggested when the source table exceeds 1 million rows).
+**Used when:** `use_bisection=True` is set in the config, or the user opts in via the CLI prompt (auto-suggested when the source table exceeds 1 million rows). The CLI offers it only between two connections of the same engine: segment hashes from different engines never match.
 
 ### Core idea
 
-Divide each table into N equal-sized buckets ordered by a sortable `bisection_key` column, compute an aggregate hash per bucket, and only fetch rows for buckets where the hashes differ. For tables with localised differences (e.g. only recent rows changed), only a small fraction of the data is ever transferred.
+Divide each table into N equal-sized buckets ordered by a sortable `bisection_key` column, compute an aggregate hash per bucket, and only fetch rows for buckets where the hashes differ. For tables with localised differences (e.g. only recent rows changed), only a small fraction of the data is ever transferred. Buckets are split by position, so an added or deleted row shifts every later bucket: the result is still correct, because rows from all differing buckets are classified together, but most rows may be fetched.
 
 ### Constants
 
@@ -381,7 +424,8 @@ The aggregate hash expression is built by `_build_aggregate_hash_expr()` using e
 
 | Connector | `aggregate_hash` function |
 |---|---|
-| PostgreSQL | `BIT_XOR(CONV(SUBSTRING(MD5({COL}), 1, 16), 16, 10))` |
+| PostgreSQL (14+) | `BIT_XOR(('x' \|\| SUBSTRING(MD5({COL}), 1, 16))::bit(64)::bigint)` |
+| Yugabyte | none — BISECTION is unsupported |
 | MySQL | `BIT_XOR(CONV(SUBSTRING(MD5(CONCAT({COL})), 1, 16), 16, 10))` |
 | Snowflake | `BIT_XOR(HASH({COL}))` |
 | BigQuery | `BIT_XOR(FARM_FINGERPRINT({COL}))` |
