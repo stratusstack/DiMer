@@ -41,6 +41,10 @@ class DatabricksConnector(DataSourceConnector):
         "median_algorithm": "Greenwald-Khanna quantile summary",
     }
 
+    def connected_database(self) -> Optional[str]:
+        """The catalog, Databricks' top-level namespace."""
+        return self.connection_config.extra_params.get("catalog", self.DEFAULT_CATALOG)
+
     def get_required_params(self) -> List[str]:
         """Return list of required connection parameters for Databricks."""
         return ["host"]  # host is the Databricks workspace URL

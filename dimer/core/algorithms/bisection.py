@@ -9,10 +9,20 @@ from dimer.core.algorithms.base import (
     BaseAlgorithm,
     BISECTION_DEFAULT_SEGMENTS,
     BISECTION_DEFAULT_THRESHOLD,
+    _build_row_frames,
     _get_col_value,
+    _supports_sql,
     _validate_identifier,
 )
-from dimer.core.models import DiffAlgorithm, DiffResult, DiffRun, RowStatus
+from dimer.core.models import (
+    Assurance,
+    ComparisonPurpose,
+    Coverage,
+    DiffAlgorithm,
+    DiffResult,
+    DiffRun,
+    RowStatus,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -20,8 +30,8 @@ logger = structlog.get_logger(__name__)
 def _build_aggregate_hash_expr(connector, col_exprs: List[str]) -> str:
     """Build a segment-level aggregate hash expression from column expressions.
 
-    Each column is cast to text and concatenated (same as _build_hash_expr),
-    then wrapped in the connector's aggregate hash function (e.g. BIT_XOR(MD5(...))).
+    Columns are framed NULL-safely (same as _build_hash_expr), then wrapped in
+    the connector's aggregate hash function (e.g. BIT_XOR(MD5(...))).
     Raises NotImplementedError if the connector does not declare 'aggregate_hash'.
     """
     if "aggregate_hash" not in connector.DIALECTS:
@@ -29,12 +39,12 @@ def _build_aggregate_hash_expr(connector, col_exprs: List[str]) -> str:
             f"Connector {type(connector).__name__} does not support bisection "
             "(DIALECTS missing 'aggregate_hash' key)"
         )
-    cast_tmpl = connector.DIALECTS.get("cast_to_text", "CAST({COL} AS VARCHAR)")
-    sep = connector.DIALECTS["concatenation"]
-    agg_hash_tmpl = connector.DIALECTS["aggregate_hash"]
-    cast_cols = [cast_tmpl.replace("{COL}", col) for col in col_exprs]
-    inner = sep.join(cast_cols)
-    return agg_hash_tmpl.replace("{COL}", inner)
+    return connector.DIALECTS["aggregate_hash"].replace("{COL}", _build_row_frames(connector, col_exprs))
+
+
+def supports_bisection(connector: Any) -> bool:
+    """True when the connector can hash a whole segment in SQL."""
+    return _supports_sql(connector) and "aggregate_hash" in connector.DIALECTS
 
 
 class BisectionAlgorithm(BaseAlgorithm):
@@ -42,12 +52,29 @@ class BisectionAlgorithm(BaseAlgorithm):
 
     Divides each table into ``BISECTION_DEFAULT_SEGMENTS`` buckets ordered
     by ``bisection_key``, computes an aggregate hash per bucket, and only
-    fetches rows for buckets where hashes differ.  For each differing bucket
-    the rows are fetched from both sides and classified in-memory.
+    fetches rows for buckets where hashes differ.  Rows from all differing
+    buckets are fetched from both sides and classified in-memory together.
     """
 
-    def run(self) -> DiffRun:
+    ALGORITHM = DiffAlgorithm.BISECTION
+    PURPOSE = ComparisonPurpose.ROW_EQUALITY
+    ASSURANCE = Assurance.PROBABILISTIC
+    COVERAGE = Coverage.FULL
+    REQUIRES_KEYS = True
+
+    def _run(self) -> DiffRun:
         start = time.time()
+
+        unsupported = sorted({
+            type(c).__name__ for c in (self._left_connector, self._right_connector)
+            if not supports_bisection(c)
+        })
+        if unsupported:
+            return DiffRun(
+                match=False,
+                error=f"BISECTION is not supported by {', '.join(unsupported)} (no segment hash)",
+                algorithm=DiffAlgorithm.BISECTION,
+            )
 
         bisection_key = (
             self._left_config.get('bisection_key')  # type: ignore[attr-defined]
@@ -105,10 +132,22 @@ class BisectionAlgorithm(BaseAlgorithm):
         safe_a = _validate_identifier(table_a, case_a)
         safe_b = _validate_identifier(table_b, case_b)
 
+        # Key rules (ADR-0001 §D4) — the XOR aggregate cancels identical rows,
+        # so unique non-NULL keys are a precondition, not an optimisation
+        self._check_keys_sql(self._left_connector, safe_a, keys_a, case_a)
+        self._check_keys_sql(self._right_connector, safe_b, keys_b, case_b)
+
         # Row counts
         count_a = self._count_rows(self._left_connector, safe_a)
         count_b = self._count_rows(self._right_connector, safe_b)
         logger.info(f"Row counts — source: {count_a}, target: {count_b}")
+
+        # Determine the B-side bisection key name (same index in keys_b if it's a key col)
+        bisection_key_b = bisection_key
+        for ka, kb in zip(keys_a, keys_b):
+            if ka.lower() == bisection_key.lower():
+                bisection_key_b = kb
+                break
 
         # Segment hashes for both sides
         logger.info(f"Querying segment hashes ({segment_count} buckets, bisection_key={bisection_key!r})")
@@ -116,7 +155,7 @@ class BisectionAlgorithm(BaseAlgorithm):
             self._left_connector, safe_a, common_columns, bisection_key, segment_count, case_a
         )
         segs_b = self._query_segment_hashes(
-            self._right_connector, safe_b, common_columns, bisection_key, segment_count, case_b
+            self._right_connector, safe_b, common_columns_b, bisection_key_b, segment_count, case_b
         )
 
         all_buckets = set(segs_a.keys()) | set(segs_b.keys())
@@ -155,15 +194,12 @@ class BisectionAlgorithm(BaseAlgorithm):
         key_set_lower = {k.lower() for k in keys_a}
         non_key_cols = [c for c in common_columns if c.lower() not in key_set_lower]
 
-        # Determine the B-side bisection key name (same index in keys_b if it's a key col)
-        bisection_key_b = bisection_key
-        for ka, kb in zip(keys_a, keys_b):
-            if ka.lower() == bisection_key.lower():
-                bisection_key_b = kb
-                break
-
-        # Process each differing bucket
-        row_diffs = []
+        # Fetch every differing bucket, then classify them together: buckets are
+        # split by position, so an added or deleted row pushes unchanged rows into
+        # a neighbouring bucket on one side. Both of those buckets differ, so
+        # the row is fetched on both sides and only matches up across buckets.
+        rows_a: List[Dict[str, Any]] = []
+        rows_b: List[Dict[str, Any]] = []
         depth_reached = 1
 
         for bucket_num in sorted(differing_buckets):
@@ -179,24 +215,24 @@ class BisectionAlgorithm(BaseAlgorithm):
 
             logger.debug(f"Fetching rows for differing bucket {bucket_num} (≤{max_cnt} rows per side)")
 
-            rows_a_raw = self._fetch_bucket_rows(
+            rows_a.extend(self._fetch_bucket_rows(
                 self._left_connector, safe_a, bisection_key, bucket_num, segment_count, common_columns, case_a
-            )
+            ))
             rows_b_raw = self._fetch_bucket_rows(
                 self._right_connector, safe_b, bisection_key_b, bucket_num, segment_count, common_columns_b, case_b
             )
 
             # Remap B rows to A-side canonical column names
-            rows_b_remapped = [
+            rows_b.extend(
                 {col_a: _get_col_value(row, col_b) for col_a, col_b in zip(common_columns, common_columns_b)}
                 for row in rows_b_raw
-            ]
+            )
 
-            lookup_a = {tuple(_get_col_value(r, k) for k in keys_a): r for r in rows_a_raw}
-            lookup_b = {tuple(_get_col_value(r, k) for k in keys_a): r for r in rows_b_remapped}
-
-            bucket_diffs = self._classify_rows(lookup_a, lookup_b, keys_a, non_key_cols, common_columns)
-            row_diffs.extend(bucket_diffs)
+        row_diffs = self._classify_rows(
+            self._index_rows(rows_a, keys_a, table_a),
+            self._index_rows(rows_b, keys_a, table_b),
+            keys_a, non_key_cols, common_columns,
+        )
 
         added_count = sum(1 for r in row_diffs if r.status == RowStatus.ADDED)
         deleted_count = sum(1 for r in row_diffs if r.status == RowStatus.DELETED)

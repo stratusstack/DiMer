@@ -28,7 +28,7 @@ embedding infrastructure — see TODO_FOR_LATER.md §Value search & membership).
 """
 
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import structlog
 
@@ -46,6 +46,7 @@ from dimer.core.models import (
     ValueSearchSourceConfig,
     ValueSearchTargetConfig,
 )
+from dimer.core.table_names import TableNameError, get_sql_table_metadata
 
 logger = structlog.get_logger(__name__)
 
@@ -141,7 +142,12 @@ class ValueSearchAlgorithm:
             run.execution_time_seconds = time.time() - start
             return run
 
-        columns, skipped_columns = self._resolve_target_columns(target_table)
+        try:
+            columns, skipped_columns = self._resolve_target_columns(target_table)
+        except TableNameError as e:
+            run.error = str(e)
+            run.execution_time_seconds = time.time() - start
+            return run
         if not columns:
             run.error = "No searchable target columns (after type filtering / target_columns)"
             run.execution_time_seconds = time.time() - start
@@ -237,13 +243,7 @@ class ValueSearchAlgorithm:
 
     def _resolve_target_columns(self, target_table: str) -> Tuple[List[str], List[str]]:
         """Return (searchable_columns, skipped_columns) from target metadata."""
-        schema: Optional[str] = None
-        table = target_table
-        if "." in target_table:
-            schema, table = target_table.rsplit(".", 1)
-            schema = schema.split(".")[-1].strip('"')
-            table = table.strip('"')
-        metadata = self._target_connector.get_table_metadata(table, schema_name=schema)
+        metadata = get_sql_table_metadata(self._target_connector, target_table)
 
         column_filter = self._target_config.get("target_columns")
         wanted = {c.lower() for c in column_filter} if column_filter else None

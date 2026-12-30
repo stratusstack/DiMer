@@ -40,7 +40,7 @@ The CLI walks you through four steps:
 
 1. **Select sources** — choose the data source type for each side
 2. **Verify `.env`** — checks all required credentials, retries until complete
-3. **Establish connections** — connects using the best available driver
+3. **Establish connections** — connects using the best available driver; if both sides are the same type (Snowflake, PostgreSQL, CockroachDB, Yugabyte), first asks which database each target uses
 4. **Compare tables** — enter table names, join keys, pick algorithm, run diff
 
 After each diff you are prompted to save the results to the diff history database.
@@ -55,10 +55,10 @@ After each diff you are prompted to save the results to the diff history databas
     ...
 
 ── Step 4: Asset comparison ────────────────────────────────
-  Target 1 (postgresql) — table name
-    > public.orders
+  Target 1 (mysql) — table name
+    > shop.orders
 
-  Detecting join keys for Target 1 (public.orders)...
+  Detecting join keys for Target 1 (shop.orders)...
     ✓  Primary keys detected: id
     Use these as join keys? [Y/n]:
 
@@ -70,7 +70,7 @@ After each diff you are prompted to save the results to the diff history databas
   Threshold rows/segment [1000]:
 
   ──────────────────────────────────────────────────────
-  Source  : postgresql           public.orders
+  Source  : mysql                shop.orders
   Target  : snowflake            PUBLIC.ORDERS
   Keys    : id  ←→  id
   Algorithm: BISECTION  (key=id, threshold=1000)
@@ -103,8 +103,8 @@ DiMer selects the algorithm automatically based on the data sources involved. On
 
 | Algorithm | When used | How |
 |---|---|---|
-| `JOIN_DIFF` | Same database instance | SQL JOINs only — no data leaves the DB |
-| `HASH_DIFF` | Different DB instances (default) | Narrow key+hash fetch, then targeted row fetch |
+| `JOIN_DIFF` | One connection can query both tables (default) | SQL JOINs only — no data leaves the DB |
+| `HASH_DIFF` | Otherwise (default) | Narrow key+hash fetch, then targeted row fetch |
 | `BISECTION` | Explicit opt-in (large tables) | NTILE segment hashing — fetches only differing buckets |
 | `SAMPLED` | Explicit opt-in (very large tables, cross-DB only) | Statistical sample — estimates diff rate with confidence interval |
 | `FULL_FETCH_DIFF` | Legacy / direct call only | Full table fetch into Python |
@@ -406,7 +406,7 @@ pytest tests/test_postgres_integration.py -v -s
 1. Create a directory under `dimer/connectors/<source>/`
 2. Subclass `DataSourceConnector` from `dimer.core.base`
 3. Implement `get_required_params()`, `get_connection_methods()`, and a `_connect_<method>()` for each
-4. Define `DIALECTS` with five keys: `hash`, `concatenation`, `cast_to_text`, `aggregate_hash` (required for bisection), and optionally `IDENTIFIER_CASE`
+4. Define `DIALECTS` with `hash`, `concatenation`, `cast_to_text` and, for bisection, `aggregate_hash`; optionally set `IDENTIFIER_CASE`, and `JOIN_SCOPE = "server"` if one connection can query every database on the server
 5. Register in `dimer/connectors/<source>/__init__.py` and in `_auto_register_connectors()` in `factory.py`
 6. Add unit and integration tests
 

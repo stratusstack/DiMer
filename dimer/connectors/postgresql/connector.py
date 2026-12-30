@@ -29,7 +29,8 @@ class PostgreSQLConnector(DataSourceConnector):
         "hash": "MD5({COL}::text)",
         "concatenation": "||",
         "cast_to_text": "CAST({COL} AS TEXT)",
-        "aggregate_hash": "BIT_XOR(CONV(SUBSTRING(MD5({COL}), 1, 16), 16, 10))",
+        # First 64 bits of the MD5 as a bigint; the BIT_XOR aggregate needs PostgreSQL 14+
+        "aggregate_hash": "BIT_XOR(('x' || SUBSTRING(MD5({COL}), 1, 16))::bit(64)::bigint)",
         "random_func": "RANDOM()",
     }
     # SKETCH_DIFF (UC3): vanilla PostgreSQL has no built-in cardinality

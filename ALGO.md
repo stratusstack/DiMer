@@ -4,8 +4,8 @@ DiMer implements ten diff algorithms. Three are selected automatically based on 
 
 | Algorithm       | Selected when                              | Key characteristic                                      |
 | --------------- | ------------------------------------------ | ------------------------------------------------------- |
-| `JOIN_DIFF`     | Both tables on the same DB instance        | SQL JOINs only — no data leaves the DB                  |
-| `HASH_DIFF`     | Tables on different DB instances (default) | Narrow Phase 1 fetch; targeted Phase 2                  |
+| `JOIN_DIFF`     | One connection can query both tables ([`JOIN_SCOPE`](#join_scope-when-one-connection-can-query-both-tables)) | SQL JOINs only — no data leaves the DB                  |
+| `HASH_DIFF`     | No single connection can query both tables | Narrow Phase 1 fetch; targeted Phase 2                  |
 | `FULL_FETCH_DIFF` | Explicit fallback                          | Full table fetch into Python                            |
 | `BISECTION`     | Explicit opt-in                            | NTILE segment hashing; best for large tables            |
 | `SAMPLED`       | Explicit opt-in; cross-DB only             | Statistical sample — estimates diff rate with Wilson CI |
@@ -15,7 +15,11 @@ DiMer implements ten diff algorithms. Three are selected automatically based on 
 | `PROFILE_DIFF`  | Explicit opt-in                            | Per-column aggregate stats compare — pushdown, no row data read |
 | `SKETCH_DIFF`   | Explicit opt-in                            | Approximate per-column cardinality (HLL-family) + approximate median — cheaper than PROFILE_DIFF at huge scale |
 
+**What a result means.** Each algorithm's purpose, assurance (`EXACT` / `PROBABILISTIC` / `APPROXIMATE`) and coverage, plus the canonicalization rules for NULLs, numbers, strings and timestamps and the key rules (keys must be non-empty, unique and non-NULL), are defined in [ADR-0001](docs/adr/0001-comparison-contract.md). Every `DiffRun` carries `purpose`, `assurance` and `coverage`, mirrored into `metadata` together with `canonicalization_version`. Setting `require_exact=True` in either config rejects non-exact algorithms, and makes HASH_DIFF value-verify rows whose hashes match.
+
 ## Algorithm selection guide
+
+At most one opt-in flag may be set across both configs; `compare()` raises `ValueError` if more than one is set.
 
 ```
 use_schema_diff=True?  (structure only; UC2)
@@ -36,21 +40,22 @@ use_embedding=True?  (vector columns, e.g. pgvector)
         └── use_bloom=True?
               └── Yes  →  BLOOM  (prefilter; certain differences only, no detail fetch)
               └── No
-                    └── Same database instance?  (never true for non-SQL sources)
-                          └── Yes  →  JOIN_DIFF  (SQL JOINs; no data leaves the DB)
+                    └── use_bisection=True?
+                          └── Yes  →  BISECTION  (NTILE hashing; best for very large tables)
                           └── No
-                                └── use_bisection=True?
-                                      └── Yes  →  BISECTION  (NTILE hashing; best for very large tables)
+                                └── use_sampling=True?
+                                      └── Yes  →  SAMPLED  (statistical sample; ValueError when one connection can query both tables)
                                       └── No
-                                            └── use_sampling=True?
-                                                  └── Yes  →  SAMPLED  (statistical sample; probabilistic answer)
+                                            └── Can one connection query both tables?  (`automatic_choice()`; never for non-SQL sources)
+                                                  └── Yes  →  JOIN_DIFF  (SQL JOINs; no data leaves the DB)
                                                   └── No   →  HASH_DIFF  (two-phase; default for cross-DB)
                                                                   └── (for debugging / comparison: FULL_FETCH_DIFF)
 ```
 
 | Scenario | Recommended algorithm |
 |---|---|
-| Both tables on the same host | `JOIN_DIFF` (automatic) |
+| One connection can query both tables: same server and database, or any two databases on one Snowflake account, MySQL, TiDB or CockroachDB server | `JOIN_DIFF` (automatic) |
+| Same PostgreSQL or Yugabyte server, different databases | `HASH_DIFF` (automatic) |
 | Cross-DB, tables < 100k rows | `HASH_DIFF` (automatic) |
 | Cross-DB, same DB type (e.g. prod ↔ staging PostgreSQL) | `HASH_DIFF` (automatic) — identical rows cost only a hash |
 | Cross-DB, mixed DB types, < 1M rows | `HASH_DIFF` (automatic) |
@@ -133,26 +138,70 @@ their value is limited to memory shape, not bytes read.
 
 ## JOIN_DIFF
 
-**File:** `dimer/core/compare.py` → `compare_within_database()`
+**File:** `dimer/core/algorithms/join_diff.py` → `JoinDiffAlgorithm` (`Diffcheck.compare_within_database()`)
 
-**Used when:** both connectors share the same `host` and `database`.
+**Used when:** one connection can query both tables. Each connector's `JOIN_SCOPE` decides this.
+
+### JOIN_SCOPE: when one connection can query both tables
+
+`JOIN_SCOPE` is a class attribute on each connector. It says how far one connection's queries can reach:
+
+| `JOIN_SCOPE` | One connection can query | Connectors |
+|---|---|---|
+| `"database"` (default) | Tables in the database it is connected to | PostgreSQL, Yugabyte, BigQuery (project), Databricks (catalog) |
+| `"server"` | Tables in any database on the server or account | Snowflake, MySQL, TiDB, CockroachDB |
+| not used | Tables in the same database file, or on the same in-memory connection | DuckDB, which overrides `join_blocker()` |
+
+The default is the cautious choice: if it is too narrow for an engine, the diff still runs, as `HASH_DIFF`. BigQuery and Databricks keep it, so tables in different projects or catalogs use `HASH_DIFF`.
+
+**How the choice is made.** `join_blocker(other)` in `dimer/core/base.py` checks these in order and returns the first reason a join isn't possible, or `None` if it is:
+
+| Check | Reason returned |
+|---|---|
+| Both sides use the same connector class | `different database types` |
+| The connector supports SQL | `not a SQL source` |
+| Same host (ignoring case) and port (engine default if unset) | `different servers` |
+| Same database, checked unless the scope is `"server"` | `different databases` |
+
+`automatic_choice()` in `dimer/core/compare.py` picks `JOIN_DIFF` when there is no blocker and `HASH_DIFF` otherwise. The CLI calls the same function and shows the reason, e.g. `HASH_DIFF (automatic: different databases)`. Hosts are compared as text, so `localhost` and `127.0.0.1` count as different servers.
+
+**Examples**
+
+| Source → target | Algorithm |
+|---|---|
+| PostgreSQL `source_a` → `source_b`, same server | `HASH_DIFF` |
+| PostgreSQL, two schemas in `source_a` | `JOIN_DIFF` |
+| Snowflake `DB1` → `DB2`, same account | `JOIN_DIFF` |
+| Snowflake, two accounts | `HASH_DIFF` |
+
+**Joining across databases.** When the two connections are attached to different databases, `JOIN_DIFF`:
+
+1. Fully qualifies both table names (`DB1.PUBLIC.ORDERS`; `database.table` on MySQL and TiDB). Otherwise the target name would resolve in the source's database, and a table could be compared with itself.
+2. Reads each side's schema through its own connection.
+3. Checks that the source connection can read the target table. If it can't, the run fails with an access error. It never falls back to `HASH_DIFF`, because `join_blocker()` runs no queries and can't see permissions.
+
+**Adding a connector.** Set `JOIN_SCOPE = "server"` only if one connection can query every database on the server. If the engine's top-level namespace isn't `ConnectionConfig.database`, override `connected_database()` (Databricks returns the catalog). If its table names aren't `database.schema.table`, override `qualified_name()` (MySQL).
+
+Cross-database joins have not been run on a live Snowflake, MySQL, TiDB or CockroachDB server yet; the tests are in `tests/test_join_reach.py`.
 
 ### How it works
 
-All queries run on the left connector since both tables are reachable from a single connection. No data is fetched into Python except for the column-level detail of a small number of modified rows.
+All data queries run on the left connector, since both tables are reachable from that one connection. No data is fetched into Python except for the column-level detail of a small number of modified rows.
 
 **Step 1 — Schema metadata**
 
 Fetches column lists for both tables and computes the intersection (`common_columns`). Columns present on only one side are logged as warnings but do not abort the diff.
 
-**Step 2 — Row counts**
+**Step 2 — Key checks and row counts**
+
+Each table is checked for NULL and duplicate keys (`... WHERE key IS NULL LIMIT 5`, `... GROUP BY key HAVING COUNT(*) > 1 LIMIT 5`). If either check finds rows, the run fails with up to 5 example keys.
 
 ```sql
 SELECT COUNT(*) AS row_count FROM <table_a>
 SELECT COUNT(*) AS row_count FROM <table_b>
 ```
 
-Used for the summary statistics only; does not affect which rows are compared.
+Counts are used for the summary statistics only; they don't affect which rows are compared.
 
 **Step 3 — Deleted rows** (in source A, not in target B)
 
@@ -171,18 +220,17 @@ Same pattern with the join reversed.
 
 **Step 5 — Modified rows** (present in both, non-key columns differ)
 
-A per-row hash is built in SQL using the connector's `DIALECTS["hash"]`, `DIALECTS["cast_to_text"]`, and `DIALECTS["concatenation"]`. 
-For example, for PostgreSQL this expands to:
+Non-key columns are compared one by one with a NULL-safe predicate, `DIALECTS["distinct_from"]` (default `{A} IS DISTINCT FROM {B}`; MySQL uses `NOT ({A} <=> {B})`). No row hash is involved, so the result is `EXACT`:
 
 ```sql
 SELECT a.key_col
 FROM table_a a
 INNER JOIN table_b b ON a.key_col = b.key_col
-WHERE MD5(CAST(a.col1 AS TEXT) || CAST(a.col2 AS TEXT))
-   != MD5(CAST(b.col1 AS TEXT) || CAST(b.col2 AS TEXT))
+WHERE a.col1 IS DISTINCT FROM b.col1
+   OR a.col2 IS DISTINCT FROM b.col2
 ```
 
-Only key columns are returned — the hash comparison happens entirely inside the DB.
+Only key columns are returned. The comparison happens entirely inside the DB.
 
 **Step 6 — Column-level detail** (for up to `MAX_DETAIL_ROWS = 100` modified rows)
 
@@ -191,7 +239,7 @@ SELECT col1, col2, ... FROM table_a WHERE (key_col = ?) OR (key_col = ?) ...
 SELECT col1, col2, ... FROM table_b WHERE (key_col = ?) OR (key_col = ?) ...
 ```
 
-Full row values are fetched for both sides, then compared column-by-column in Python to populate `DiffRow.mismatched_columns`, `source_values`, and `target_values`.
+Full row values are fetched for both sides, then compared column-by-column by canonical value in Python to populate `DiffRow.mismatched_columns`, `source_values`, and `target_values`.
 
 ### Data transferred
 
@@ -213,7 +261,7 @@ Full row values are fetched for both sides, then compared column-by-column in Py
 
 **File:** `dimer/core/compare.py` → `compare_hash_diff()`
 
-**Used when:** tables are on different DB instances (the default for cross-database diffs).
+**Used when:** no single connection can query both tables (see [`JOIN_SCOPE`](#join_scope-when-one-connection-can-query-both-tables)).
 
 ### How it works
 
@@ -222,18 +270,17 @@ Two phases. Phase 1 is always a narrow fetch. Phase 2 is a targeted fetch of onl
 ### Phase 1 — Narrow fetch
 
 ```sql
--- on connector A
-SELECT key_col, MD5(CAST(col1 AS TEXT) || CAST(col2 AS TEXT)) AS _dimer_row_hash
+-- on connector A (PostgreSQL)
+SELECT key_col,
+       MD5(COALESCE(CAST(LENGTH(CAST(col1 AS TEXT)) AS TEXT) || ':' || CAST(col1 AS TEXT), 'N')
+        || COALESCE(CAST(LENGTH(CAST(col2 AS TEXT)) AS TEXT) || ':' || CAST(col2 AS TEXT), 'N')::text)
+         AS _dimer_row_hash
 FROM schema.table_a
-
--- on connector B
-SELECT key_col, HASH(TO_VARCHAR(col1) || TO_VARCHAR(col2)) AS _dimer_row_hash
-FROM schema.table_b
 ```
 
-The hash expression is built with `_build_hash_expr()` using each connector's `DIALECTS`. Regardless of how many non-key columns the table has, each row produces exactly one hash value.
+`_build_hash_expr()` frames each column as `<length>:<text>`, with `N` for NULL, and then hashes the result using the connector's `DIALECTS`. A NULL therefore never hashes like `''`, and `('ab','c')` never hashes like `('a','bc')`. Each row produces exactly one hash value however many non-key columns the table has.
 
-Python builds two dictionaries: `{key_tuple → hash}` for each side.
+Python builds two dictionaries, `{key_tuple → hash}`, one per side. A NULL or duplicate key fails the run instead of overwriting an entry.
 
 Analyzing this output from both source and target will help find DELETED rows, ADDED rows and MODIFIED rows.
 
@@ -241,7 +288,7 @@ Analyzing this output from both source and target will help find DELETED rows, A
 
 **Same DB type** (e.g. PostgreSQL ↔ PostgreSQL on different hosts):
 
-Both sides use the same `DIALECTS["hash"]` function, so the hash values are directly comparable. Rows whose hashes match are provably identical — they are counted as matched and skipped entirely.
+Both sides use the same `DIALECTS["hash"]` recipe, so the hash values are directly comparable. Rows whose hashes match are counted as matched without fetching their values, so the result's assurance is `PROBABILISTIC`. With `require_exact=True` this shortcut is skipped and every common row is value-compared, as for different DB types.
 
 ```
 candidates = [key for key in keys_in_both if hash_a[key] != hash_b[key]]
@@ -251,7 +298,7 @@ Only `candidates` rows are fetched in Phase 2 — potentially zero rows if the t
 
 **Different DB types** (e.g. PostgreSQL ↔ Snowflake):
 
-`MD5(...)` and `HASH(...)` produce different values for the same data so the hashes are not cross-comparable. All `keys_in_both` become candidates, but only their rows are fetched — ADDED and DELETED rows are never re-fetched.
+`MD5(...)` and `HASH(...)` produce different values for the same data, so the hashes are not cross-comparable. All `keys_in_both` become candidates, and only their rows are fetched; ADDED and DELETED rows are never re-fetched. Every candidate is value-compared, so the result is `EXACT`.
 
 ### Phase 2 — Targeted fetch
 
@@ -265,8 +312,7 @@ WHERE (key_col = v1) OR (key_col = v2) OR ...   -- up to 500 keys per chunk
 
 B rows are remapped to A-side canonical column names, then:
 
-- **Same DB type:** all candidates are confirmed modified (hash already differed); column-level detail is computed for up to `MAX_DETAIL_ROWS = 100` rows
-- **Different DB type:** Python `_python_row_hash()` is used to determine which candidates actually differ, then `_classify_rows()` populates `DiffRow` entries
+`_classify_rows()` compares the canonical values of every candidate (ADR-0001 §D3), so `125.00` equals `125.0000` and NULL never equals `''`, and populates `DiffRow` entries. This applies to the same-DB-type path too: a differing SQL hash only nominates a candidate, because the hash is taken over the engine's text cast and equal values can cast to different text (`NUMERIC(10,2)` vs `NUMERIC(10,4)`). Candidates whose canonical values are equal count as matched.
 
 ### Data transferred
 
@@ -324,7 +370,7 @@ B rows are remapped to A-side canonical column names to normalise casing differe
 
 **Step 3 — Python classification**
 
-Two key → row dictionaries are built. Set operations identify ADDED and DELETED rows. For common keys, `_python_row_hash()` computes `MD5(str(val1) + "|" + str(val2) + ...)` on the non-key columns. Rows with differing hashes are MODIFIED.
+Two key → row dictionaries are built; a NULL or duplicate key fails the run. Set operations identify ADDED and DELETED rows. For common keys, the non-key columns are compared by canonical value (ADR-0001 §D3), and rows that differ are MODIFIED.
 
 **Step 4 — Column-level detail**
 
@@ -340,11 +386,11 @@ Fetches the entire table from both sides before any comparison can begin. Memory
 
 **File:** `dimer/core/compare.py` → `compare_bisection()`
 
-**Used when:** `use_bisection=True` is set in the config, or the user opts in via the CLI prompt (auto-suggested when the source table exceeds 1 million rows).
+**Used when:** `use_bisection=True` is set in the config, or the user opts in via the CLI prompt (auto-suggested when the source table exceeds 1 million rows). The CLI offers it only between two connections of the same engine: segment hashes from different engines never match.
 
 ### Core idea
 
-Divide each table into N equal-sized buckets ordered by a sortable `bisection_key` column, compute an aggregate hash per bucket, and only fetch rows for buckets where the hashes differ. For tables with localised differences (e.g. only recent rows changed), only a small fraction of the data is ever transferred.
+Divide each table into N equal-sized buckets ordered by a sortable `bisection_key` column, compute an aggregate hash per bucket, and only fetch rows for buckets where the hashes differ. For tables with localised differences (e.g. only recent rows changed), only a small fraction of the data is ever transferred. Buckets are split by position, so an added or deleted row shifts every later bucket: the result is still correct, because rows from all differing buckets are classified together, but most rows may be fetched.
 
 ### Constants
 
@@ -378,7 +424,8 @@ The aggregate hash expression is built by `_build_aggregate_hash_expr()` using e
 
 | Connector | `aggregate_hash` function |
 |---|---|
-| PostgreSQL | `BIT_XOR(CONV(SUBSTRING(MD5({COL}), 1, 16), 16, 10))` |
+| PostgreSQL (14+) | `BIT_XOR(('x' \|\| SUBSTRING(MD5({COL}), 1, 16))::bit(64)::bigint)` |
+| Yugabyte | none — BISECTION is unsupported |
 | MySQL | `BIT_XOR(CONV(SUBSTRING(MD5(CONCAT({COL})), 1, 16), 16, 10))` |
 | Snowflake | `BIT_XOR(HASH({COL}))` |
 | BigQuery | `BIT_XOR(FARM_FINGERPRINT({COL}))` |
@@ -403,7 +450,7 @@ FROM (
 WHERE _bisect_bucket = 3
 ```
 
-B rows are remapped to A-side canonical names. The static `_classify_rows()` helper then performs Python-side ADDED / DELETED / MODIFIED classification using `_python_row_hash()`.
+B rows are remapped to A-side canonical names. The `_classify_rows()` helper then performs Python-side ADDED / DELETED / MODIFIED classification by canonical value. Buckets whose fingerprints match are trusted without fetching, so BISECTION results are `PROBABILISTIC`. NULL and duplicate keys are rejected by a pushdown pre-check, because the XOR aggregate cancels identical rows.
 
 A warning is logged when a bucket's row count exceeds `bisection_threshold` — all rows are still fetched and compared in-memory; no further subdivision is performed in the current implementation.
 
@@ -638,13 +685,23 @@ MODIFIED detectable. Different connector types → key membership only
 connectors compute the Python MD5 row hash client-side via
 `fetch_key_hashes()`, so two MongoDB sides are comparable.
 
+SQL row hashes are taken over each column's text cast, and BLOOM never fetches
+values to verify a differing hash. A column whose declared common type or
+numeric scale differs between the sides (`NUMERIC(10,2)` vs `NUMERIC(10,4)`)
+is therefore left out of the row hash and listed in
+`metadata["unhashed_columns"]`: changes in it go undetected, which a prefilter
+may miss, but a reported MODIFIED stays certain. Limitation: columns declared
+alike can still cast differently when the two sessions differ in settings
+(e.g. time zone for `TIMESTAMPTZ`), or in timestamp precision, which column
+metadata doesn't carry.
+
 ### Result semantics
 
 - `row_diffs` holds key-only `DiffRow`s capped at `MAX_DETAIL_ROWS` (no
   column detail is ever fetched — that is what keeps it cheap).
 - `match=True` requires zero definite differences **and** equal row counts.
 - `DiffRun.metadata`: `prefilter`, `bloom_fpr`, `bloom_bits_per_side`,
-  `bloom_hash_count`, `hash_comparable`, `definite_added`,
+  `bloom_hash_count`, `hash_comparable`, `unhashed_columns`, `definite_added`,
   `definite_deleted`, `definite_modified`.
 
 ### Data transferred
